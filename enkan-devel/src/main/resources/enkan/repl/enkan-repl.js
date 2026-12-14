@@ -314,7 +314,12 @@
     // --- WebSocket ---
 
     function connect() {
-        ws = new WebSocket('ws://localhost:' + WS_PORT + '/repl');
+        var token = window.prompt('Enter the WebSocket REPL token for local port ' + WS_PORT);
+        if (!/^[A-Za-z0-9_-]{43}$/.test(token || '')) {
+            term.writeln('A valid REPL token is required to connect.');
+            return;
+        }
+        ws = new WebSocket('ws://127.0.0.1:' + WS_PORT + '/repl', ['enkan-repl', 'auth.' + token]);
         ws.onopen = function() {
             var msg = 'Connected to enkan REPL on port ' + WS_PORT;
             term.writeln(msg);

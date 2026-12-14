@@ -9,16 +9,23 @@ import org.junit.jupiter.api.TestInstance;
 
 import java.io.*;
 import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.net.http.WebSocketHandshakeException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Integration tests that start a real {@link JShellRepl} with a
@@ -26,6 +33,15 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class WebSocketTransportProviderTest {
+    private static final String ORIGIN = "http://localhost:3000";
+    private static final String TOKEN = newToken();
+
+    private static String newToken() {
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+    }
+
     private JShellRepl repl;
     private ExecutorService replThread;
     private int wsPort;
@@ -33,7 +49,7 @@ class WebSocketTransportProviderTest {
     @BeforeAll
     void startServer() {
         repl = new JShellRepl(MinimalSystemFactory.class.getName());
-        WebSocketTransportProvider wsProvider = new WebSocketTransportProvider();
+        WebSocketTransportProvider wsProvider = new WebSocketTransportProvider(0, ORIGIN, TOKEN);
         repl.addTransportProvider(wsProvider);
 
         replThread = Executors.newSingleThreadExecutor(r -> {
@@ -51,7 +67,7 @@ class WebSocketTransportProviderTest {
             wsPort = wsProvider.getPort();
             if (wsPort > 0) {
                 try {
-                    new Socket("localhost", wsPort).close();
+                    new Socket("127.0.0.1", wsPort).close();
                     break;
                 } catch (Exception ignored) {
                 }
@@ -70,8 +86,45 @@ class WebSocketTransportProviderTest {
     }
 
     @Test
+    void doesNotListenWithoutCredential() throws Exception {
+        try (WebSocketServer server = new WebSocketServer(0, ORIGIN, null, (session, message) -> {})) {
+            Thread thread = Thread.ofVirtual().start(server);
+            thread.join(5000);
+            assertThat(thread.isAlive()).isFalse();
+            assertThat(server.getPort()).isZero();
+        }
+    }
+
+    @Test
+    void rejectsMissingCredentialsWrongCredentialsAndUntrustedOrigins() {
+        assertForbidden(null, null);
+        assertForbidden(null, ORIGIN);
+        assertForbidden(newToken(), ORIGIN);
+        assertForbidden(TOKEN, "http://localhost:3001");
+        assertForbidden(TOKEN, "null");
+    }
+
+    private void assertForbidden(String token, String origin) {
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            WebSocket.Builder builder = client.newWebSocketBuilder();
+            if (origin != null) builder.header("Origin", origin);
+            if (token == null) {
+                builder.subprotocols("enkan-repl");
+            } else {
+                builder.subprotocols("enkan-repl", "auth." + token);
+            }
+            var handshake = builder.buildAsync(URI.create("ws://127.0.0.1:" + wsPort + "/repl"),
+                    new WebSocket.Listener() {}).thenAccept(WebSocket::abort);
+            ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> handshake.get(5, TimeUnit.SECONDS));
+            assertThat(failure.getCause()).isInstanceOfSatisfying(WebSocketHandshakeException.class,
+                    e -> assertThat(e.getResponse().statusCode()).isEqualTo(403));
+        }
+    }
+
+    @Test
     void connectAndExecuteHelp() throws Exception {
-        try (WsClient ws = new WsClient("localhost", wsPort)) {
+        try (WsClient ws = new WsClient("127.0.0.1", wsPort)) {
             ws.send("/help");
             List<String> messages = ws.receiveUntilDone();
             assertThat(messages).isNotEmpty();
@@ -84,7 +137,7 @@ class WebSocketTransportProviderTest {
 
     @Test
     void evalExpression() throws Exception {
-        try (WsClient ws = new WsClient("localhost", wsPort)) {
+        try (WsClient ws = new WsClient("127.0.0.1", wsPort)) {
             ws.send("1 + 1");
             List<String> messages = ws.receiveUntilDone();
             assertThat(messages.stream().anyMatch(m -> m.contains("2")))
@@ -95,12 +148,12 @@ class WebSocketTransportProviderTest {
 
     @Test
     void disconnectDoesNotCauseServerError() throws Exception {
-        try (WsClient ws = new WsClient("localhost", wsPort)) {
+        try (WsClient ws = new WsClient("127.0.0.1", wsPort)) {
             ws.send("/help");
             ws.receiveUntilDone();
         }
         // Connect again to verify server is still healthy
-        try (WsClient ws = new WsClient("localhost", wsPort)) {
+        try (WsClient ws = new WsClient("127.0.0.1", wsPort)) {
             ws.send("1 + 1");
             List<String> messages = ws.receiveUntilDone();
             assertThat(messages).isNotEmpty();
@@ -133,6 +186,8 @@ class WebSocketTransportProviderTest {
                     "Connection: Upgrade\r\n" +
                     "Sec-WebSocket-Key: " + key + "\r\n" +
                     "Sec-WebSocket-Version: 13\r\n" +
+                    "Origin: " + ORIGIN + "\r\n" +
+                    "Sec-WebSocket-Protocol: enkan-repl, auth." + TOKEN + "\r\n" +
                     "\r\n";
             out.write(request.getBytes(StandardCharsets.UTF_8));
             out.flush();
@@ -147,7 +202,7 @@ class WebSocketTransportProviderTest {
             }
             String headerStr = headers.toString();
             assertThat(headerStr).startsWith("HTTP/1.1 101");
-            assertThat(headerStr).contains(expectedAccept);
+            assertThat(headerStr).contains(expectedAccept, "Sec-WebSocket-Protocol: enkan-repl\r\n");
         }
 
         private static String computeAccept(String key) throws Exception {

@@ -69,7 +69,13 @@
             }
             function showPrompt() { waitingForResponse = false; term.write(PROMPT); }
 
-            var ws = new WebSocket('ws://localhost:' + WS_PORT + '/repl');
+            var token = window.prompt('Enter the WebSocket REPL token for local port ' + WS_PORT);
+            if (!/^[A-Za-z0-9_-]{43}$/.test(token || '') || !/^\d{1,5}$/.test(WS_PORT) || WS_PORT > 65535) {
+                term.writeln('A valid REPL token and local port are required to connect.');
+                return;
+            }
+            var ws = new WebSocket('ws://127.0.0.1:' + WS_PORT + '/repl', ['enkan-repl', 'auth.' + token]);
+            token = null;
             ws.onopen = function() { term.writeln('Connected to enkan REPL on port ' + WS_PORT); showPrompt(); };
             ws.onclose = function() { term.writeln('\r\n\x1b[31mDisconnected\x1b[0m'); };
             ws.onmessage = function(e) {

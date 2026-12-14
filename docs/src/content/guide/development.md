@@ -159,7 +159,25 @@ status codes during development.
 app.use(new HttpStatusCatMiddleware());
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:214beabdc1d0f466bf0c41b0a3e5289d2b212e2d695019bcfaf8b7d479da976c -->
+
+## Browser REPL
+
+The browser REPL is disabled unless you set `ENKAN_REPL_WS_TOKEN` in the
+development process environment. Use 32 random bytes encoded as unpadded
+base64url (43 characters). Keep the token private and enter it when the
+browser console prompts for it.
+
+The listener binds to `127.0.0.1`. Open the console from a trusted page on
+`http://localhost:3000`. If your development app uses a different origin,
+set `REPL_WS_ORIGIN` to its exact scheme, host and port as shown by
+`location.origin`. Start the development process before connecting.
+
 ## Registering Development Commands
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Development commands are registered via `DevelCommandRegister` when bootstrapping the REPL:
 

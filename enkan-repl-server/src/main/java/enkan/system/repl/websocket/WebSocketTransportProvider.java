@@ -1,5 +1,6 @@
 package enkan.system.repl.websocket;
 
+import enkan.Env;
 import enkan.system.repl.TransportContext;
 import enkan.system.repl.TransportProvider;
 
@@ -13,6 +14,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class WebSocketTransportProvider implements TransportProvider {
     private final int port;
+    private final String allowedOrigin;
+    private final String token;
     private WebSocketServer wsServer;
 
     /**
@@ -23,18 +26,26 @@ public class WebSocketTransportProvider implements TransportProvider {
     }
 
     /**
-     * Create a provider with a specific port.
+     * Create a loopback-only provider. Set ENKAN_REPL_WS_TOKEN to enable it
+     * and REPL_WS_ORIGIN to override the default browser origin (http://localhost:3000).
      *
      * @param port the port to listen on, or 0 for ephemeral
      */
     public WebSocketTransportProvider(int port) {
+        this(port, Env.getString("repl.ws.origin", "http://localhost:3000"),
+                System.getenv("ENKAN_REPL_WS_TOKEN"));
+    }
+
+    WebSocketTransportProvider(int port, String allowedOrigin, String token) {
         this.port = port;
+        this.allowedOrigin = allowedOrigin;
+        this.token = token;
     }
 
     @Override
     public void start(TransportContext context) {
         Map<String, WebSocketServerTransport> wsTransports = new ConcurrentHashMap<>();
-        wsServer = new WebSocketServer(port, (session, message) -> {
+        wsServer = new WebSocketServer(port, allowedOrigin, token, (session, message) -> {
             WebSocketServerTransport t = wsTransports.computeIfAbsent(session.getId(), id -> {
                 WebSocketServerTransport transport = new WebSocketServerTransport(session);
                 context.registerBroadcast(id, transport);

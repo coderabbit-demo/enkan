@@ -1,6 +1,9 @@
 package enkan.system.repl.websocket;
 
+import enkan.Env;
+
 import java.io.*;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
@@ -8,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
@@ -25,7 +29,11 @@ public class WebSocketServer implements Runnable, Closeable {
     private static final Logger LOG = Logger.getLogger(WebSocketServer.class.getName());
     private static final String WS_MAGIC_STRING = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+    private static final String REPL_PROTOCOL = "enkan-repl";
+
     private final int port;
+    private final String allowedOrigin;
+    private final byte[] credential;
     private final BiConsumer<WebSocketSession, String> messageHandler;
     private final Map<String, WebSocketSession> sessions = new ConcurrentHashMap<>();
     private volatile ServerSocket serverSocket;
@@ -33,18 +41,34 @@ public class WebSocketServer implements Runnable, Closeable {
     private volatile Consumer<String> onDisconnect;
 
     /**
-     * @param port           the port to listen on
-     * @param messageHandler callback invoked for each received text message
+     * Create a loopback listener using the WebSocket REPL token and origin configuration.
      */
     public WebSocketServer(int port, BiConsumer<WebSocketSession, String> messageHandler) {
+        this(port, Env.getString("repl.ws.origin", "http://localhost:3000"),
+                System.getenv("ENKAN_REPL_WS_TOKEN"), messageHandler);
+    }
+
+    WebSocketServer(int port, String allowedOrigin, String token,
+                    BiConsumer<WebSocketSession, String> messageHandler) {
         this.port = port;
+        this.allowedOrigin = allowedOrigin;
+        this.credential = token != null && token.matches("[A-Za-z0-9_-]{43}")
+                ? ("auth." + token).getBytes(StandardCharsets.UTF_8) : null;
         this.messageHandler = messageHandler;
     }
 
     @Override
     public void run() {
-        try {
-            serverSocket = new ServerSocket(port);
+        if (credential == null) {
+            LOG.warning("WebSocket REPL disabled: ENKAN_REPL_WS_TOKEN must be 32 random bytes encoded as unpadded base64url");
+            return;
+        }
+        if (!(allowedOrigin.startsWith("http://") || allowedOrigin.startsWith("https://"))) {
+            LOG.warning("WebSocket REPL disabled: REPL_WS_ORIGIN must be an HTTP or HTTPS origin");
+            return;
+        }
+        try (ServerSocket listener = new ServerSocket(port, 0, InetAddress.getByName("127.0.0.1"))) {
+            serverSocket = listener;
             LOG.info("WebSocket server listening on port " + port);
 
             while (!stopped) {
@@ -70,14 +94,13 @@ public class WebSocketServer implements Runnable, Closeable {
 
     private void handleClient(Socket client) {
         WebSocketSession session = null;
-        try {
+        try (client) {
             // Use a single BufferedInputStream for both handshake and WebSocket frames.
             // BufferedReader must NOT be used here — it reads ahead and steals frame bytes.
             BufferedInputStream bis = new BufferedInputStream(client.getInputStream());
             BufferedOutputStream bos = new BufferedOutputStream(client.getOutputStream());
 
             if (!performHandshake(bis, bos)) {
-                client.close();
                 return;
             }
 
@@ -128,6 +151,8 @@ public class WebSocketServer implements Runnable, Closeable {
     private boolean performHandshake(InputStream in, OutputStream out) throws IOException {
         // Read headers line-by-line (byte-by-byte to avoid read-ahead)
         String wsKey = null;
+        String origin = null;
+        String protocols = null;
         String line;
         boolean firstLine = true;
         while ((line = readLine(in)) != null) {
@@ -137,8 +162,19 @@ public class WebSocketServer implements Runnable, Closeable {
             }
             if (line.isEmpty()) break; // end of headers
 
-            if (line.toLowerCase().startsWith("sec-websocket-key:")) {
-                wsKey = line.substring("sec-websocket-key:".length()).trim();
+            int colon = line.indexOf(':');
+            if (colon < 1) return false;
+            String value = line.substring(colon + 1).trim();
+            switch (line.substring(0, colon).toLowerCase(Locale.ROOT)) {
+                case "sec-websocket-key" -> wsKey = value;
+                case "origin" -> {
+                    if (origin != null) return false;
+                    origin = value;
+                }
+                case "sec-websocket-protocol" -> {
+                    if (protocols != null) return false;
+                    protocols = value;
+                }
             }
         }
 
@@ -147,17 +183,33 @@ public class WebSocketServer implements Runnable, Closeable {
             return false;
         }
 
+        // Native clients can omit Origin, but all clients need the credential.
+        if (line == null || (origin != null && !origin.equals(allowedOrigin)) || !authorized(protocols)) {
+            out.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    .getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            return false;
+        }
+
         String acceptKey = computeAcceptKey(wsKey);
-        LOG.info("WebSocket handshake: key=" + wsKey + " accept=" + acceptKey);
         String response = "HTTP/1.1 101 Switching Protocols\r\n" +
                 "Upgrade: websocket\r\n" +
                 "Connection: Upgrade\r\n" +
+                "Sec-WebSocket-Protocol: " + REPL_PROTOCOL + "\r\n" +
                 "Sec-WebSocket-Accept: " + acceptKey + "\r\n" +
                 "\r\n";
         out.write(response.getBytes(StandardCharsets.UTF_8));
         out.flush();
 
         return true;
+    }
+
+    private boolean authorized(String protocols) {
+        if (protocols == null) return false;
+        String[] offered = protocols.split(",", -1);
+        // Select only the fixed protocol; never echo the credential.
+        return offered.length == 2 && REPL_PROTOCOL.equals(offered[0].trim())
+                && MessageDigest.isEqual(credential, offered[1].trim().getBytes(StandardCharsets.UTF_8));
     }
 
     /**
